@@ -1,0 +1,4 @@
+# react-scan and vite pull in esbuild, whose install script pnpm blocks by default (ERR_PNPM_IGNORED_BUILDS).
+# It is not needed: the platform binary comes from esbuild's optional dependency, so the script stays off.
+allowBuilds:
+  esbuild: false
