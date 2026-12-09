@@ -1,0 +1,3 @@
+# Check out text files with LF on every OS. The formatter (oxfmt) expects LF; without this, Git on
+# Windows (core.autocrlf=true) checks files out with CRLF and `pnpm format` flags every file.
+* text=auto eol=lf

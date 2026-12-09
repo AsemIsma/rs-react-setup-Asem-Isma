@@ -1,0 +1,191 @@
+name: Deploy course modules to Pages
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches:
+      - 'functional-components_*'
+      - 'routing_*'
+      - 'state-management_*'
+      - 'queries_*'
+      - 'advanced-hooks_*'
+      - 'forms_*'
+
+# The deployment replaces the entire site, so serialize the read, update, and publish.
+concurrency:
+  group: course-pages
+  queue: max
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    if: >-
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pages: read
+    outputs:
+      module: ${{ steps.module.outputs.name }}
+      url: ${{ steps.build.outputs.url }}
+    steps:
+      - name: Identify module
+        id: module
+        env:
+          BRANCH: ${{ github.event.workflow_run.head_branch }}
+        run: |
+          module="${BRANCH%%_*}"
+          case "$module" in
+            functional-components|routing|state-management|queries|advanced-hooks|forms)
+              echo "name=$module" >> "$GITHUB_OUTPUT"
+              ;;
+            *) exit 1 ;;
+          esac
+      - uses: actions/configure-pages@v5
+        id: pages
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+      - run: pnpm install --frozen-lockfile
+      - name: Build module
+        id: build
+        env:
+          BASE_PATH: ${{ steps.pages.outputs.base_path }}
+          BASE_URL: ${{ steps.pages.outputs.base_url }}
+          MODULE: ${{ steps.module.outputs.name }}
+        run: |
+          pnpm build --base="${BASE_PATH%/}/$MODULE/"
+          test -f dist/index.html
+          if [[ -n "$(find dist ! -type d ! -type f -print -quit)" ]]; then
+            echo "The build must contain only regular files and directories."
+            exit 1
+          fi
+          echo "url=${BASE_URL%/}/$MODULE/" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: module-build
+          path: dist/
+          if-no-files-found: error
+          overwrite: true
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ needs.build.outputs.url }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: publication
+      - uses: actions/download-artifact@v4
+        with:
+          name: module-build
+          path: incoming
+      - name: Update the saved module build
+        working-directory: publication
+        env:
+          MODULE: ${{ needs.build.outputs.module }}
+          CI_RUN_NUMBER: ${{ github.event.workflow_run.run_number }}
+          CI_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          # A missing ref is expected only on the first deployment.
+          if git ls-remote --exit-code origin refs/heads/pages-builds; then
+            git fetch --depth=1 origin refs/heads/pages-builds
+            git switch --detach FETCH_HEAD
+          else
+            status=$?
+            if [[ "$status" != 2 ]]; then
+              exit "$status"
+            fi
+            git switch --orphan pages-builds
+          fi
+
+          revision="revisions/$MODULE"
+          if [[ -f "$revision" ]] && (( $(cat "$revision") > CI_RUN_NUMBER )); then
+            echo "Keeping the newer saved build of $MODULE."
+            exit 0
+          fi
+          test -f ../incoming/index.html
+          mkdir -p site revisions
+          rm -rf -- "site/$MODULE"
+          mv -- ../incoming "site/$MODULE"
+          printf '%s\n' "$CI_RUN_NUMBER" > "$revision"
+          if [[ "$MODULE" == routing ]]; then
+            cp -- site/routing/index.html site/404.html
+          fi
+
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add --force -- site revisions
+          if ! git diff --cached --quiet; then
+            git commit -m "Save $MODULE build from $CI_SHA"
+            git push origin HEAD:refs/heads/pages-builds
+          fi
+      - uses: actions/upload-pages-artifact@v4
+        id: pages-artifact
+        with:
+          name: github-pages-${{ github.run_attempt }}
+          path: publication/site
+      - name: Deploy and wait for GitHub Pages
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT_ID: ${{ steps.pages-artifact.outputs.artifact_id }}
+        run: |
+          # Pages resolves this version as a commit in the repository. Use the saved site commit.
+          build_version=$(git -C publication rev-parse HEAD)
+          deployments="repos/$GITHUB_REPOSITORY/pages/deployments"
+          oidc_token=$(curl --fail --silent --show-error --max-time 30 \
+            --header "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL" | jq --exit-status --raw-output '.value')
+          printf '::add-mask::%s\n' "$oidc_token"
+
+          deployment_id=$(OIDC_TOKEN="$oidc_token" jq --null-input \
+            --argjson artifact_id "$ARTIFACT_ID" --arg version "$build_version" \
+            '{artifact_id: $artifact_id, pages_build_version: $version, oidc_token: env.OIDC_TOKEN}' \
+            | timeout 30s gh api --method POST "$deployments" --input - --jq '.id // empty')
+          if [[ -z "$deployment_id" ]]; then
+            echo '::error::GitHub Pages returned no deployment ID.'
+            exit 1
+          fi
+          echo "Pages deployment $deployment_id uses version $build_version from artifact $ARTIFACT_ID."
+
+          deployment="$deployments/$deployment_id"
+          trap 'timeout 30s gh api --method POST "$deployment/cancel" >/dev/null || true' EXIT
+          trap 'exit 130' INT
+          trap 'exit 143' TERM
+          deadline=$((SECONDS + 600))
+          while (( SECONDS < deadline )); do
+            if status=$(timeout 30s gh api "$deployment" --jq '.status'); then
+              case "$status" in
+                succeed)
+                  trap - EXIT
+                  echo 'GitHub Pages deployment succeeded.'
+                  exit 0
+                  ;;
+                deployment_failed|deployment_perms_error|deployment_content_failed|deployment_cancelled|deployment_lost)
+                  trap - EXIT
+                  echo "::error::GitHub Pages deployment finished with status: $status"
+                  exit 1
+                  ;;
+              esac
+            fi
+            sleep 10
+          done
+          echo '::error::GitHub Pages did not report a final status within 10 minutes.'
+          exit 1
