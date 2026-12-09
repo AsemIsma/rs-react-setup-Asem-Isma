@@ -1,0 +1,17 @@
+{
+  "singleQuote": true,
+  "semi": true,
+  "tabWidth": 2,
+  "trailingComma": "all",
+  "printWidth": 100,
+  "ignorePatterns": [
+    "dist",
+    "coverage",
+    "node_modules",
+    "scripts",
+    ".agents",
+    ".claude",
+    ".codex",
+    ".cursor"
+  ]
+}
