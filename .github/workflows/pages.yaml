@@ -26,11 +26,11 @@ node-version: 20
 cache: 'npm'
 - run: npm ci
 - run: npm run build
-# Optional SPA fallback to prevent 404 on refresh
 - run: cp dist/index.html dist/404.html
 - uses: actions/upload-pages-artifact@v3
-with:
-path: dist
+  with:
+   path: dist
+
 deploy:
 needs: build
 runs-on: ubuntu-latest
@@ -40,4 +40,3 @@ url: ${{ steps.deployment.outputs.page_url }}
 steps:
 - id: deployment
 uses: actions/deploy-pages@v4
-
